@@ -165,6 +165,11 @@ class Ship {
     const NOSE = 21;
     const ox = this.x + Math.cos(this.angle) * NOSE;
     const oy = this.y + Math.sin(this.angle) * NOSE;
+    // Disparo triple: 3 balas en abanico mientras dure el power-up
+    if (tripleTimer > 0) {
+      const SPREAD = 0.2;
+      return [-SPREAD, 0, SPREAD].map(d => new Bullet(ox, oy, this.angle + d));
+    }
     return [new Bullet(ox, oy, this.angle)];
   }
 
@@ -235,11 +240,82 @@ class Particle {
   }
 }
 
+// ── Power-up: disparo triple ──────────────────────────────────────────────────
+const TRIPLE_DURATION        = 5;  // segundos de disparo triple
+const MAX_POWERUPS_PER_LEVEL = 3;  // tope de apariciones por nivel
+// Probabilidad de que haya 1, 2 o 3 power-ups en un nivel (el 3º es el más difícil)
+const POWERUP_COUNT_WEIGHTS  = [0.6, 0.3, 0.1];
+
+class PowerUp {
+  constructor(x, y) {
+    this.x = x;
+    this.y = y;
+    const angle = rand(0, Math.PI * 2);
+    const speed = rand(10, 30);
+    this.vx = Math.cos(angle) * speed;
+    this.vy = Math.sin(angle) * speed;
+    this.radius = 10;
+    this.ttl  = 8;
+    this.time = 0;
+    this.dead = false;
+  }
+
+  update(dt) {
+    this.x = wrap(this.x + this.vx * dt, W);
+    this.y = wrap(this.y + this.vy * dt, H);
+    this.time += dt;
+    this.ttl  -= dt;
+    if (this.ttl <= 0) this.dead = true;
+  }
+
+  draw() {
+    // Parpadea durante los últimos 2 segundos
+    if (this.ttl < 2 && Math.floor(this.ttl * 8) % 2 === 0) return;
+    const pulse = 1 + Math.sin(this.time * 6) * 0.15;
+    ctx.save();
+    ctx.translate(this.x, this.y);
+    ctx.strokeStyle = '#0ff';
+    ctx.lineWidth   = 1.5;
+    ctx.beginPath();
+    ctx.arc(0, 0, this.radius * pulse, 0, Math.PI * 2);
+    ctx.stroke();
+    // Tres líneas en abanico
+    for (const d of [-0.45, 0, 0.45]) {
+      const a = -Math.PI / 2 + d;
+      ctx.beginPath();
+      ctx.moveTo(0, 4);
+      ctx.lineTo(Math.cos(a) * 7, 4 + Math.sin(a) * 9);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+}
+
 // ── Estado del juego ──────────────────────────────────────────────────────────
-let ship, bullets, asteroids, particles;
+let ship, bullets, asteroids, particles, powerUps;
 let score, lives, level;
 let state;      // 'playing' | 'dead' | 'gameover'
 let deadTimer;
+let tripleTimer = 0;     // segundos restantes de disparo triple
+let destroyedCount;      // asteroides destruidos en el nivel actual
+let powerUpAt;           // índices de destrucción en que aparece un power-up
+
+// Cada asteroide grande produce 7 destrucciones (1 grande + 2 medianos + 4 pequeños).
+// Se eligen entre 1 y MAX_POWERUPS_PER_LEVEL momentos al azar: al menos uno por nivel.
+// La cantidad es ponderada: cada power-up adicional es menos probable que el anterior.
+function planPowerUps(count) {
+  const total = count * 7;
+  let r = Math.random();
+  let n = 1;
+  for (let i = 0; i < POWERUP_COUNT_WEIGHTS.length; i++) {
+    r -= POWERUP_COUNT_WEIGHTS[i];
+    if (r < 0) { n = i + 1; break; }
+  }
+  n = Math.min(n, total);
+  powerUpAt = new Set();
+  while (powerUpAt.size < n) powerUpAt.add(randInt(1, total));
+  destroyedCount = 0;
+}
 
 function spawnAsteroids(count) {
   const SAFE_DIST = 130;
@@ -258,19 +334,25 @@ function initGame() {
   bullets   = [];
   asteroids = [];
   particles = [];
+  powerUps  = [];
+  tripleTimer = 0;
   score  = 0;
   lives  = 3;
   level  = 1;
   state  = 'playing';
   spawnAsteroids(4);
+  planPowerUps(4);
 }
 
 function nextLevel() {
   level++;
   bullets   = [];
   particles = [];
+  powerUps  = [];
+  tripleTimer = 0;   // el power-up se pierde al pasar de nivel
   ship.reset();
   spawnAsteroids(3 + level);
+  planPowerUps(3 + level);
 }
 
 function explode(x, y, count = 8) {
@@ -280,6 +362,7 @@ function explode(x, y, count = 8) {
 function killShip() {
   explode(ship.x, ship.y, 14);
   ship.dead = true;
+  tripleTimer = 0;   // el power-up se pierde al morir
   lives--;
   if (lives <= 0) {
     state = 'gameover';
@@ -303,6 +386,8 @@ function update(dt) {
     particles.forEach(p => p.update(dt));
     particles = particles.filter(p => !p.dead);
     asteroids.forEach(a => a.update(dt));
+    powerUps.forEach(p => p.update(dt));
+    powerUps = powerUps.filter(p => !p.dead);
     if (deadTimer <= 0) { state = 'playing'; ship.reset(); }
     return;
   }
@@ -316,9 +401,20 @@ function update(dt) {
   bullets.forEach(b => b.update(dt));
   asteroids.forEach(a => a.update(dt));
   particles.forEach(p => p.update(dt));
+  powerUps.forEach(p => p.update(dt));
+  if (tripleTimer > 0) tripleTimer = Math.max(0, tripleTimer - dt);
 
   bullets   = bullets.filter(b => !b.dead);
   particles = particles.filter(p => !p.dead);
+
+  // Nave recoge power-up
+  for (const p of powerUps) {
+    if (!p.dead && dist(ship, p) < ship.radius + p.radius) {
+      p.dead = true;
+      tripleTimer = TRIPLE_DURATION;
+    }
+  }
+  powerUps = powerUps.filter(p => !p.dead);
 
   // Bala vs asteroide
   const newAsteroids = [];
@@ -330,6 +426,9 @@ function update(dt) {
         score += POINTS[a.size];
         explode(a.x, a.y, a.size * 5);
         newAsteroids.push(...a.split());
+        destroyedCount++;
+        // No aparece si ya hay un disparo triple activo u otro power-up en pantalla
+        if (powerUpAt.has(destroyedCount) && tripleTimer <= 0 && powerUps.length === 0) powerUps.push(new PowerUp(a.x, a.y));
       }
     }
   }
@@ -381,6 +480,12 @@ function drawHUD() {
   for (let i = 0; i < lives; i++)
     drawLifeIcon(W - 16 - i * 22, 18);
 
+  if (tripleTimer > 0) {
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#0ff';
+    ctx.fillText(`TRIPLE ${Math.ceil(tripleTimer)}s`, 14, 46);
+  }
+
 }
 
 function drawOverlay(title, sub) {
@@ -399,6 +504,7 @@ function draw() {
 
   particles.forEach(p => p.draw());
   asteroids.forEach(a => a.draw());
+  powerUps.forEach(p => p.draw());
   bullets.forEach(b => b.draw());
   ship.draw();
 
